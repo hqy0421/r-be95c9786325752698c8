@@ -1,0 +1,11 @@
+{
+  "id": "p02",
+  "revision": "r2",
+  "title": "Wide Survey Strip",
+  "lines": [
+    "Wide strip for the opposite-clamp back preflight.",
+    "It exceeds the transformed back printable panel."
+  ],
+  "width": 230,
+  "height": 200
+}

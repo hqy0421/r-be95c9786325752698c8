@@ -1,8 +1,9 @@
 """Planning for nested, single-fold signatures with millimetre trim geometry."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from .manuscript import Page, dimension, identifier
+from .press import Press
 
 
 @dataclass(frozen=True)
@@ -67,9 +68,10 @@ class Signature:
     stock: Stock
     slots: tuple[Slot, ...]
     sheets: tuple[Sheet, ...]
+    press: Press = field(default_factory=Press.standard)
 
     def snapshot(self):
-        return {
+        snapshot = {
             "number": self.number, "first": self.first, "capacity": self.capacity,
             "stock": asdict(self.stock),
             "pages": [slot.page.record() for slot in self.slots if slot.page is not None],
@@ -79,6 +81,11 @@ class Signature:
                 for sheet in self.sheets
             ],
         }
+        # The legacy/default press has no feed transform and serializes exactly
+        # like the V1 snapshots, so old signed proofs keep their fingerprints.
+        if not self.press.is_standard:
+            snapshot["press"] = self.press.record()
+        return snapshot
 
 
 def placement_record(placement):
@@ -99,15 +106,17 @@ def validate_capacity(capacity):
     return capacity
 
 
-def plan(pages, stock, capacity):
+def plan(pages, stock, capacity, press=None):
     validate_capacity(capacity)
+    press = press or Press.standard()
     return tuple(
-        impose_signature(index // capacity + 1, index + 1, pages[index:index + capacity], stock, capacity)
+        impose_signature(index // capacity + 1, index + 1, pages[index:index + capacity], stock, capacity, press)
         for index in range(0, len(pages), capacity)
     )
 
 
-def impose_signature(number, first, pages, stock, capacity):
+def impose_signature(number, first, pages, stock, capacity, press=None):
+    press = press or Press.standard()
     slots = tuple(
         Slot(index + 1, first + index, pages[index] if index < len(pages) else None)
         for index in range(capacity)
@@ -122,7 +131,7 @@ def impose_signature(number, first, pages, stock, capacity):
             back_slots = back_slots[::-1]
             rotation = 180
         sheets.append(Sheet(layer + 1, front, build_side(back_slots, stock, rotation)))
-    return Signature(number, first, capacity, stock, slots, tuple(sheets))
+    return Signature(number, first, capacity, stock, slots, tuple(sheets), press)
 
 
 def build_side(slots, stock, rotation):
@@ -143,13 +152,47 @@ def trim_rect(panel, page, stock):
     return Rect(center - page.width / 2, (stock.height - page.height) / 2, page.width, page.height)
 
 
+def panel_region(placement, stock):
+    """Printable panel rectangle in proof plate top-left millimetres.
+
+    Each side has two panels split by the fold; the outer edge keeps the
+    stock allowance and the fold is the inner hard boundary.
+    """
+    fold = stock.width / 2
+    if placement.panel == "left":
+        return Rect(stock.margin, stock.margin, fold - stock.margin, stock.height - 2 * stock.margin)
+    return Rect(fold, stock.margin, stock.width - stock.margin - fold, stock.height - 2 * stock.margin)
+
+
 def trim_fits(placement, stock):
     rect = placement.trim
     if rect is None:
         return True
-    fold = stock.width / 2
-    left, right = (stock.margin, fold) if placement.panel == "left" else (fold, stock.width - stock.margin)
+    region = panel_region(placement, stock)
     return (
-        left <= rect.x and rect.x + rect.width <= right
-        and stock.margin <= rect.y and rect.y + rect.height <= stock.height - stock.margin
+        region.x <= rect.x and rect.x + rect.width <= region.x + region.width
+        and region.y <= rect.y and rect.y + rect.height <= region.y + region.height
+    )
+
+
+def placement_fits(placement, stock, press=None):
+    """Crop preflight predicate for one placement.
+
+    Front sides and the standard press use the proof-plate panel bounds.
+    A non-standard press's back side is checked in back-feed coordinates:
+    both the trim and its printable panel region are mapped through the
+    press transform, so interception follows the transformed printable area.
+    """
+    rect = placement.trim
+    if rect is None:
+        return True
+    if press is None or press.is_standard:
+        return trim_fits(placement, stock)
+    transform = press.transform_for(stock)
+    moved = transform.map_rect(rect)
+    area = transform.map_rect(panel_region(placement, stock))
+    eps = 1e-9
+    return (
+        area.x - eps <= moved.x and moved.x + moved.width <= area.x + area.width + eps
+        and area.y - eps <= moved.y and moved.y + moved.height <= area.y + area.height + eps
     )
